@@ -1,0 +1,13 @@
+[
+  {
+    "date": "2026-12-11",
+    "mode": "PR Review",
+    "score": 88,
+    "findings": {
+      "critical": 0,
+      "warning": 2,
+      "suggestion": 2
+    },
+    "scope": "dsh-recall v0.4.0 working tree vs released 0.4.0"
+  }
+]

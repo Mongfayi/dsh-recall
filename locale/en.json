@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Message recall",
+    "description": "Removes one message and everything after it from the conversation and from the model's history — durably, without ever reverting file changes."
+  }
+}

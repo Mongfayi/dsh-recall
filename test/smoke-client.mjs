@@ -52,7 +52,7 @@ const made = handoff.factory((spec) => {
 	throw new Error('unexpected require: ' + spec)
 })
 moduleRec.exports = made
-const { apply, recallDefinition, contentParts, projectUserText, restoreDraft, restoreDraftImages, isRecalledAnchor, recordRecalledRange, wrapRecalledRowDefinition, installRecalledRowIntercepts } = moduleRec.exports
+const { apply, recallDefinition, contentParts, projectUserText, restoreDraft, restoreDraftImages, isRecalledAnchor, recordRecalledRange, noteConversationSession, wrapRecalledRowDefinition, installRecalledRowIntercepts, restoreInterceptedDefinitions, resetRecallState } = moduleRec.exports
 if (typeof apply !== 'function') throw new Error('exports.apply missing')
 
 const cssTags = styles.filter((t) => t.dataset && t.dataset.plugin === 'dsh-recall')
@@ -70,22 +70,23 @@ if (!recallCss.includes('right:38px') || !recallCss.includes('bottom:0')) throw 
 
 // definition shape
 if (recallDefinition.kind !== 'recall' || recallDefinition.target !== 'chat') throw new Error('recall definition malformed')
-// 0.2.0-rc.2: the tombstone is a `system/message` surface replacement carrying
-// the positional startSeq/endSeq shape (an assistant/message can no longer be a
-// replacement at all — it may not cite `sourceEventSeqs`)
+// 0.2.2: the tombstone is an empty `user/message` surface replacement carrying
+// the positional startSeq/endSeq shape — `user/message` is the only message
+// event the v4 lifecycle admits outside an open turn/step, and a recall runs at
+// idle after `turn/end`
 const tombstone = {
-	type: 'system/message',
+	type: 'user/message',
 	seq: 9,
 	surfaceOp: { op: 'replace', startSeq: 4, endSeq: 7 },
 	sourceEventSeqs: [4, 7],
-	data: { turn: 1, step: 1, recall: { boundary: 4, end: 7 }, message: { id: 'r', role: 'system', source: { kind: 'system-prompt' }, content: [] } },
+	data: { turn: 1, step: 1, recall: { boundary: 4, end: 7 }, id: 'r', role: 'user', source: { kind: 'user' }, content: [] },
 }
 const match = recallDefinition.match(tombstone)
 if (!match || match.id !== '9' || match.role !== 'start') throw new Error('recall definition match failed')
-if (recallDefinition.match({ type: 'user/message', seq: 1, data: {} }) !== null) throw new Error('recall definition must not match other events')
+if (recallDefinition.match({ type: 'user/message', seq: 1, data: { id: 'u', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] } }) !== null) throw new Error('recall definition must not match an ordinary user message')
 if (recallDefinition.match({ type: 'assistant/message', seq: 2, surfaceOp: 'append', data: { message: {} } }) !== null) throw new Error('recall definition must not match plain assistant messages')
 if (recallDefinition.match({ type: 'system/message', seq: 3, surfaceOp: 'append', data: { message: { content: [{ type: 'text', text: 'sys' }] } } }) !== null) throw new Error('recall definition must not match ordinary system prompts')
-const start = recallDefinition.start({}, { event: { type: 'system/message', seq: 9, time: 1, data: { recall: { boundary: 4, end: 7 } } } })
+const start = recallDefinition.start({}, { event: { type: 'user/message', seq: 9, time: 1, data: { recall: { boundary: 4, end: 7 } } } })
 if (start.boundary !== 4 || start.end !== 7 || start.seq !== 9) throw new Error('recall definition start failed')
 console.log('recall definition OK')
 
@@ -100,6 +101,40 @@ console.log('recall definition OK')
 	if (isRecalledAnchor(undefined, ranges) !== false) throw new Error('undefined seq must be false')
 	if (recordRecalledRange(20, 23) !== false) throw new Error('duplicate range must not re-record')
 	console.log('recalled ranges OK')
+}
+
+// legacy tombstones written before host stamping: recorded with no mounted
+// session, then adopted by the first transcript that mounts; they must NEVER
+// keep hiding rows once another session's transcript takes over
+{
+	resetRecallState()
+	const { RECALL_RANGES } = moduleRec.exports
+	const recorded = recordRecalledRange(300, 302)
+	if (recorded !== true) throw new Error('legacy range should record')
+	if (isRecalledAnchor(301, [{ boundary: 300, end: 302 }]) !== true) throw new Error('unmounted legacy range must hide its own rows')
+	noteConversationSession('legacy-a')
+	if (!RECALL_RANGES.every((range) => typeof range.sessionId === 'string')) throw new Error('first mounted session must adopt unstamped ranges')
+	if (isRecalledAnchor(301, RECALL_RANGES) !== true) throw new Error('adopted legacy range must still hide the owning session')
+	noteConversationSession('legacy-b')
+	if (isRecalledAnchor(301, RECALL_RANGES) !== false) throw new Error('legacy range must not leak into another session')
+	resetRecallState()
+	console.log('legacy range adoption OK')
+}
+
+// session-scoped ranges: seqs restart at 1 per session, so a range stamped
+// with session A must stop hiding rows once session B's transcript mounts,
+// and re-apply when A is mounted again. A stamped duplicate is a distinct
+// entry from the unstamped one (legacy tombstones stay global).
+{
+	const ranges = [{ boundary: 900, end: 905, sessionId: 'session-a' }]
+	if (recordRecalledRange(900, 905, 'session-a') !== true) throw new Error('stamped range should record')
+	if (isRecalledAnchor(901, ranges) !== true) throw new Error('no mounted session yet must apply every range')
+	noteConversationSession('session-b')
+	if (isRecalledAnchor(901, ranges) !== false) throw new Error('a session-B transcript must ignore session-A ranges')
+	noteConversationSession('session-a')
+	if (isRecalledAnchor(901, ranges) !== true) throw new Error('remounting session A must re-apply its ranges')
+	if (isRecalledAnchor(19, ranges) !== false) throw new Error('session scoping must not disturb range math')
+	console.log('session-scoped ranges OK')
 }
 
 // contentParts projection
@@ -133,6 +168,12 @@ console.log('locales exposed:', locales === null ? '(not exported; verified via 
 // stub services and drive apply()
 const registrations = []
 const localeRegistrations = []
+const ctxEffects = []
+const subscriptions = []
+// one framework chat-node definition the intercept wraps (so disposal can be
+// proven to restore the shared object)
+const frameworkBuild = () => ({ key: 'assistant-step:1', kind: 'assistant-step', visibility: 'visible' })
+const frameworkDefinition = { kind: 'assistant-step', buildViewNode: frameworkBuild }
 // framework `user` seat entries visible to the plugin's delegation lookup;
 // empty = fallback mode, filled = delegation mode
 let frameworkUserEntries = []
@@ -153,14 +194,21 @@ const localeStub = {
 }
 const conversationEventsStub = {
 	register(def) {
-		registrations.push({ definition: def })
+		const entry = { definition: def }
+		registrations.push(entry)
 		return () => {
-			const index = registrations.lastIndexOf({ definition: def })
+			const index = registrations.indexOf(entry)
 			if (index !== -1) registrations.splice(index, 1)
 		}
 	},
-	entries() { return [] },
-	subscribe() { return () => {} },
+	entries() { return [frameworkDefinition] },
+	subscribe(cb) {
+		subscriptions.push(cb)
+		return () => {
+			const index = subscriptions.indexOf(cb)
+			if (index !== -1) subscriptions.splice(index, 1)
+		}
+	},
 }
 // 0.1.2-alpha.1: the definitions registry moved to `uiConversation.events`
 const uiConversationStub = { events: conversationEventsStub }
@@ -171,7 +219,7 @@ const ctxStub = {
 		if (name === 'uiConversation') return uiConversationStub
 		return undefined
 	},
-	effect(fn) { fn() }, // cordis runs effect callbacks immediately
+	effect(fn) { ctxEffects.push(fn()) }, // cordis runs the callback and keeps its disposer
 }
 apply(ctxStub)
 
@@ -182,6 +230,8 @@ if (!userReg) throw new Error('user Chat Node renderer not registered')
 if (userReg.options.priority !== -1) throw new Error('user renderer should shadow the framework default at priority -1')
 if (registrations.some((r) => r.options?.name === 'conversation.chat.assistant-actions')) throw new Error('assistant-actions registrations should have been removed')
 	if (registrations.filter((r) => r.definition === recallDefinition).length !== 1) throw new Error('recall definition not registered through uiConversation.events')
+if (subscriptions.length !== 1) throw new Error('definition registry subscription not installed')
+if (frameworkDefinition.buildViewNode === frameworkBuild) throw new Error('framework definition buildViewNode was not wrapped')
 const dict = localeRegistrations.find((r) => r.ns === 'recall')
 if (!dict) throw new Error('recall locale namespace not registered')
 const zhKeys = Object.keys(dict.dicts.zh).sort()
@@ -189,6 +239,17 @@ const enKeys = Object.keys(dict.dicts.en).sort()
 if (zhKeys.join(',') !== enKeys.join(',')) throw new Error(`zh/en key sets differ: zh=${zhKeys} en=${enKeys}`)
 if (zhKeys.length !== 6) throw new Error('unexpected dictionary size: ' + zhKeys.length)
 console.log('registrations OK:', registrations.map((r) => r.options?.id ?? r.options?.key ?? 'definition').join(', '))
+
+// plugin unload / hot reload: every page-global registration and definition
+// wrap must be undone, or a stale wrapper hides rows with the old module's
+// recalled ranges after the bundle restarts
+for (const dispose of ctxEffects) if (typeof dispose === 'function') dispose()
+if (frameworkDefinition.buildViewNode !== frameworkBuild) throw new Error('disposal must restore the framework buildViewNode')
+if (registrations.some((r) => r.definition === recallDefinition)) throw new Error('disposal must unregister the recall definition')
+if (subscriptions.length !== 0) throw new Error('disposal must release the registry subscription')
+// restoring twice (e.g. a disposed rebuild) must stay a no-op
+restoreInterceptedDefinitions()
+console.log('disposal OK')
 console.log('locale keys OK:', zhKeys.join(', '))
 
 // render the user recall node: bubble + undo button with confirm gate
@@ -548,6 +609,38 @@ console.log('restoreDraft no-ops on empty text')
 	// siblings: the recall overlay is positioned on the same actions line,
 	// LEFT of the copy button — it can never cover it
 	console.log('delegation keeps the framework row (copy button + images) and places the recall control on the same line, left of the copy button')
+}
+
+// ── degradation path: a framework seat present but not renderable (odd
+// memo shape, future refactor, broken registrant) must fall back to the inline
+// bubble WITHOUT throwing, so a framework upgrade degrades instead of blanking
+// the transcript
+{
+	resetRecallState()
+	frameworkUserEntries = [
+		{ options: { key: 'user', priority: -1, registrant: 'dsh-recall' }, component: userReg.component },
+		{ options: { key: 'user', priority: 0, registrant: '@deepseek-ai/dsh-client-ui-conversation' }, component: 42 },
+	]
+	const node = {
+		key: 'chat:user:9',
+		kind: 'user',
+		id: 'user:9',
+		target: 'chat',
+		anchorSeq: 90,
+		location: { kind: 'turn', turn: { turn: 3 } },
+		visibility: 'visible',
+		data: { kind: 'user', seq: 90, time: 1, content: [{ type: 'text', text: '退化' }] },
+	}
+	const el = userReg.component({
+		node,
+		sessionId: 's1',
+		renderMessageImages: () => null,
+		useSession: (selector) => selector({ running: false }),
+		t: (k) => k,
+	})
+	const row = el.props?.className === 'dsr-user-row' ? el : (el.children ?? []).find((c) => c && c.props?.className === 'dsr-user-row')
+	if (!row) throw new Error('non-renderable framework seat must degrade to the inline bubble')
+	console.log('degradation falls back to the inline bubble when the framework seat is not renderable')
 }
 
 console.log('\nCLIENT SMOKE OK')
